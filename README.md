@@ -24,6 +24,7 @@ powershell -ExecutionPolicy Bypass -File .\medal-patcher.ps1
 | **4** | Toggle blocking telemetry (Amplitude, Sentry, Honeycomb, Mixpanel, GA, DoubleClick) |
 | **5** | Edit `%APPDATA%\Medal\user.css` - injected into every Medal window |
 | **6** | Show the patch log (`%TEMP%\medal-patcher.log`) |
+| **7** | Toggle auto-repatch on logon (replaces Medal's default Windows startup with `medal-patcher.ps1 -Auto`) |
 
 Toggles are saved to `%LOCALAPPDATA%\medal-patcher\config.json` and restored on
 the next run. A changed toggle takes effect the next time you apply the patch.
@@ -64,8 +65,7 @@ Electron then loads the shim as the app entry point. The shim:
 
 ## Notes
 
-- **Patch needs to be reapplied every update** Medal's updater replaces `current\`, so re-run the patcher
-  after an app update.s
+- **Patch needs to be reapplied every update.** Medal's updater replaces `current\`. Enable menu option **7** to automatically repatch at Windows logon (disables Medal's default startup entry so the patch runs before Medal opens), or re-run the patcher manually after an update.
 - Revert any time with menu option 2, or manually:
   `copy /Y "%LOCALAPPDATA%\Medal\current\resources\app.asar.bak" "%LOCALAPPDATA%\Medal\current\resources\app.asar"`
 

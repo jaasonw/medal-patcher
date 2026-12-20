@@ -1,8 +1,9 @@
 <#
     medal-patcher - TUI patcher for the Medal desktop app (Electron).
 
-    Run:  irm https://raw.githubusercontent.com/<you>/medal-patcher/main/medal-patcher.ps1 | iex
+    Run:  irm https://raw.githubusercontent.com/jaasonw/medal-patcher/main/medal-patcher.ps1 | iex
     or:   .\medal-patcher.ps1
+    auto: .\medal-patcher.ps1 -Auto
 
     How it works: Medal's resources\app.asar has the ASAR-integrity and
     only-load-from-asar fuses disabled, so the entry point can be swapped.
@@ -12,10 +13,17 @@
     untouched - and serves the shim from app.asar.unpacked\index.js.
 #>
 
+param([switch]$Auto)
+
 $ErrorActionPreference = 'Stop'
 
 $script:HomeDir    = Join-Path $env:LOCALAPPDATA 'medal-patcher'
 $script:ConfigPath = Join-Path $script:HomeDir 'config.json'
+$script:AutoScript = Join-Path $script:HomeDir 'medal-patcher.ps1'
+$script:LogPath    = Join-Path $env:TEMP 'medal-patcher.log'
+$script:RunKey     = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:AutoName   = 'MedalPatcher'
+$script:RawUrl     = 'https://raw.githubusercontent.com/jaasonw/medal-patcher/main/medal-patcher.ps1'
 
 $script:State = @{
     Root      = $null
@@ -38,6 +46,10 @@ function Pause-Key {
 
 function Write-Utf8NoBom ($Path, $Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $false))
+}
+
+function Write-PatchLog ($Message) {
+    try { Add-Content -Path $script:LogPath -Value ("{0} {1}" -f (Get-Date).ToUniversalTime().ToString('o'), $Message) -Encoding UTF8 } catch { }
 }
 
 function Find-MedalRoot {
@@ -130,11 +142,70 @@ function Wait-FileUnlocked ($Path, $TimeoutSec = 30) {
     throw "Timed out waiting for $Path to be released. Close Medal fully (tray icon -> Quit) and retry."
 }
 
-function Start-Medal {
-    $exe = Join-Path $env:LOCALAPPDATA 'Medal\Medal.exe'
-    if (-not (Test-Path $exe)) { $exe = Join-Path (Split-Path $script:State.Root) 'Medal.exe' }
-    if (Test-Path $exe) { Start-Process $exe; Write-Ok 'Medal relaunched.' }
-    else { Write-Warn 'Could not find Medal.exe - start it yourself.' }
+function Get-MedalExe {
+    $exe = Join-Path (Split-Path $script:State.Root) 'Medal.exe'
+    if (Test-Path $exe) { return $exe }
+    $stub = Join-Path $env:LOCALAPPDATA 'Medal\Medal.exe'
+    if (Test-Path $stub) { return $stub }
+    return $null
+}
+
+function Start-Medal ([switch]$Quiet) {
+    $exe = Get-MedalExe
+    if ($exe) {
+        Start-Process $exe
+        if (-not $Quiet) { Write-Ok 'Medal relaunched.' }
+    } elseif (-not $Quiet) {
+        Write-Warn 'Could not find Medal.exe - start it yourself.'
+    }
+}
+
+function Get-RunValue ($Name) {
+    $props = Get-ItemProperty -Path $script:RunKey -ErrorAction SilentlyContinue
+    if ($null -eq $props) { return $null }
+    $p = $props.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function Test-AutoEnabled {
+    return ($null -ne (Get-RunValue $script:AutoName)) -and (Test-Path $script:AutoScript)
+}
+
+function Disable-MedalStartup {
+    if ($null -ne (Get-RunValue 'Medal')) {
+        Remove-ItemProperty -Path $script:RunKey -Name 'Medal' -ErrorAction SilentlyContinue
+    }
+}
+
+function Enable-MedalStartup {
+    $exe = Get-MedalExe
+    if ($exe) {
+        Set-ItemProperty -Path $script:RunKey -Name 'Medal' -Value "`"$exe`"" -ErrorAction SilentlyContinue
+    }
+}
+
+function Switch-AutoPatch {
+    if (Test-AutoEnabled) {
+        Remove-ItemProperty -Path $script:RunKey -Name $script:AutoName -ErrorAction SilentlyContinue
+        Remove-Item -Path $script:AutoScript -Force -ErrorAction SilentlyContinue
+        Enable-MedalStartup
+        Write-Ok 'Auto-repatch disabled. Medal default startup restored.'
+        return
+    }
+
+    New-Item -ItemType Directory -Path $script:HomeDir -Force | Out-Null
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        Copy-Item $PSCommandPath $script:AutoScript -Force
+    } else {
+        Write-Utf8NoBom $script:AutoScript (Invoke-RestMethod $script:RawUrl)
+    }
+
+    Disable-MedalStartup
+    $cmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script:AutoScript`" -Auto"
+    Set-ItemProperty -Path $script:RunKey -Name $script:AutoName -Value $cmd
+    Write-Ok 'Auto-repatch enabled at logon. Medal default startup disabled.'
+    Write-Info 'On logon: checks patch, repatches if Medal updated, then launches Medal.'
 }
 
 # ----------------------------------------------------------------- config ---
@@ -378,21 +449,18 @@ function Invoke-Restore ([switch]$Quiet) {
     if (-not $Quiet) { Write-Ok 'Original app.asar restored.' }
 }
 
-function Invoke-Patch {
+function Invoke-PatchCore ([switch]$Quiet) {
     $root = $script:State.Root
     $asar = Join-Path $root 'app.asar'
     $bak  = Join-Path $root 'app.asar.bak'
     $unp  = Join-Path $root 'app.asar.unpacked'
 
-    if (-not (Wait-MedalClosed)) { return }
-    $running = @(Get-Process -Name 'Medal' -ErrorAction SilentlyContinue).Count -gt 0
-    Wait-FileUnlocked $asar
-
-    if (-not (Test-Path $bak)) {
-        Write-Info 'Backing up app.asar -> app.asar.bak'
+    # Overwrite backup whenever app.asar is clean so an in-place Medal update
+    # is never rolled back to an older backup.
+    if ((Get-PatchStatus) -ne 'PATCHED' -or -not (Test-Path $bak)) {
+        if (-not $Quiet) { Write-Info 'Backing up app.asar -> app.asar.bak' }
         Copy-Item $asar $bak -Force
     } else {
-        # always patch from a clean asar so re-running is idempotent
         Copy-Item $bak $asar -Force
     }
 
@@ -410,13 +478,13 @@ function Invoke-Patch {
     New-Item -ItemType Directory -Path $unp -Force | Out-Null
     $origBytes = Get-AsarFileBytes $asar $hdr.ContentBase $offset $size
     [IO.File]::WriteAllBytes((Join-Path $unp 'index-orig.js'), $origBytes)
-    Write-Ok "Preserved original entry point ($size bytes)."
+    if (-not $Quiet) { Write-Ok "Preserved original entry point ($size bytes)." }
 
     # 2. write the shim
     $shim = New-ShimSource $script:State.Ads $script:State.Telemetry
     Write-Utf8NoBom (Join-Path $unp 'index.js') $shim
     $shimSize = (Get-Item (Join-Path $unp 'index.js')).Length
-    Write-Ok "Wrote shim ($shimSize bytes)."
+    if (-not $Quiet) { Write-Ok "Wrote shim ($shimSize bytes)." }
 
     # 3. flip the header entry to unpacked, padded to the exact same byte length
     #    so every other file's offset in the archive stays valid.
@@ -428,17 +496,58 @@ function Invoke-Patch {
 
     $byteOffset = 16 + [Text.Encoding]::UTF8.GetByteCount($hdr.Json.Substring(0, $e.Start))
     Set-AsarBytes $asar $byteOffset ([Text.Encoding]::UTF8.GetBytes($newEntry))
-    Write-Ok 'Patched app.asar header in place.'
+    if (-not $Quiet) { Write-Ok 'Patched app.asar header in place.' }
 
     Export-Config
 
     # 4. verify
     if ((Get-PatchStatus) -ne 'PATCHED') { throw 'Verification failed - restoring backup.' }
-    Write-Ok 'Verified.'
+    if (-not $Quiet) { Write-Ok 'Verified.' }
+}
+
+function Invoke-Patch {
+    $asar = Join-Path $script:State.Root 'app.asar'
+
+    if (-not (Wait-MedalClosed)) { return }
+    $running = @(Get-Process -Name 'Medal' -ErrorAction SilentlyContinue).Count -gt 0
+    Wait-FileUnlocked $asar
+
+    Invoke-PatchCore
 
     Write-Host ''
     if ($running) { Write-Warn 'Restart Medal (tray icon -> Quit, then reopen) to activate the patch.' }
     else { Start-Medal }
+}
+
+function Invoke-Auto {
+    Import-Config
+    $script:State.Root = Find-MedalRoot
+    if (-not $script:State.Root) {
+        Write-PatchLog 'auto: Medal install not found'
+        return
+    }
+
+    # Medal's updater re-adds Run\Medal on updates; keep it disabled so logon order stays deterministic.
+    Disable-MedalStartup
+
+    $asar = Join-Path $script:State.Root 'app.asar'
+    if ((Get-PatchStatus) -eq 'Clean') {
+        if (Test-FileUnlocked $asar) {
+            try {
+                Invoke-PatchCore -Quiet
+                Write-PatchLog 'auto: repatched app.asar'
+            } catch {
+                Write-PatchLog "auto: patch failed: $($_.Exception.Message)"
+                try { Invoke-Restore -Quiet } catch { }
+            }
+        } else {
+            Write-PatchLog 'auto: app.asar locked, skipped repatch'
+        }
+    }
+
+    if (-not (Get-Process -Name 'Medal' -ErrorAction SilentlyContinue)) {
+        Start-Medal -Quiet
+    }
 }
 
 # -------------------------------------------------------------------- TUI ---
@@ -461,9 +570,10 @@ function Show-Banner {
     Write-Host '   Status  : ' -NoNewline -ForegroundColor DarkGray
     Write-Host $status -ForegroundColor $color
     Write-Host '   Options : ' -NoNewline -ForegroundColor DarkGray
-    Write-Host ("remove ads [{0}]   block telemetry [{1}]" -f `
+    Write-Host ("remove ads [{0}]   block telemetry [{1}]   auto-repatch [{2}]" -f `
         $(if ($script:State.Ads)       { 'on' } else { 'off' }),
-        $(if ($script:State.Telemetry) { 'on' } else { 'off' })) -ForegroundColor White
+        $(if ($script:State.Telemetry) { 'on' } else { 'off' }),
+        $(if (Test-AutoEnabled)        { 'on' } else { 'off' })) -ForegroundColor White
     Write-Host ''
     Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
 }
@@ -476,6 +586,7 @@ function Show-Menu {
     Write-Host '   [4] ' -NoNewline -ForegroundColor Cyan; Write-Host 'Toggle: block telemetry'
     Write-Host '   [5] ' -NoNewline -ForegroundColor Cyan; Write-Host 'Edit custom CSS (user.css)'
     Write-Host '   [6] ' -NoNewline -ForegroundColor Cyan; Write-Host 'Show patch log'
+    Write-Host '   [7] ' -NoNewline -ForegroundColor Cyan; Write-Host 'Toggle: auto-repatch on logon'
     Write-Host '   [0] ' -NoNewline -ForegroundColor Cyan; Write-Host 'Exit'
     Write-Host ''
     Write-Host '   Choose: ' -NoNewline -ForegroundColor Yellow
@@ -530,6 +641,7 @@ function Main {
                 '4' { $script:State.Telemetry = -not $script:State.Telemetry; Export-Config }
                 '5' { Edit-UserCss }
                 '6' { Show-Log }
+                '7' { Switch-AutoPatch; Pause-Key }
                 '0' { return }
                 default { }
             }
@@ -542,4 +654,4 @@ function Main {
     }
 }
 
-Main
+if ($Auto) { Invoke-Auto } else { Main }
